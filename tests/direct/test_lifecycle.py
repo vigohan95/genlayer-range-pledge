@@ -209,11 +209,86 @@ def test_timings(direct_vm, direct_deploy):
 
 def test_board_lookup(direct_vm, direct_deploy, direct_alice):
     c = deploy(direct_deploy)
-    assert c.pledge_for_board("stripe") == -1
+    assert c.pledges_for_board("stripe") == []
     pid = pledge(c, direct_vm, direct_alice, "stripe")
-    assert c.pledge_for_board("stripe") == pid
+    [row] = c.pledges_for_board("stripe")
+    assert row["pledge_id"] == pid and row["sponsor"] == hexaddr(direct_alice)
+    assert row["board_verified"] is False and row["company"] == "" and row["company_named_by_sponsor"] == "Stripe"
     assert c.get_counts() == {"pledges": 1, "notices": 0}
 
+
+# --- Codex review: a second sponsor must not be able to take over a board's lookup -----
+
+BOARD_URL = r"https://boards-api\.greenhouse\.io/v1/boards/stripe$"
+
+
+def _board(vm, intro, name="Stripe", status=200):
+    vm.mock_web(BOARD_URL, {"status": status, "body": json.dumps({"name": name, "content": intro})})
+
+
+def test_a_later_pledge_does_not_replace_an_earlier_one(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    first = pledge(c, direct_vm, direct_alice, "stripe")
+    second = pledge(c, direct_vm, direct_bob, "stripe", company="Stripe Inc (official)")
+    rows = c.pledges_for_board("stripe")
+    assert [r["pledge_id"] for r in rows] == [first, second]
+    assert [r["sponsor"] for r in rows] == [hexaddr(direct_alice), hexaddr(direct_bob)]
+    assert all(r["company"] == "" for r in rows)           # neither has proved anything yet
+
+
+def test_board_owner_verifies_by_putting_the_token_on_the_board(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    squatter = pledge(c, direct_vm, direct_bob, "stripe", company="Stripe")
+    real = pledge(c, direct_vm, direct_alice, "stripe")
+    token = c.board_token(real)
+    assert token.startswith("rangepledge:0x") and token.endswith(":" + str(real))
+    assert c.board_token(squatter) != token
+
+    _board(direct_vm, "")                                    # nothing on the board yet
+    with direct_vm.expect_revert("TOKEN_NOT_FOUND"):
+        c.verify_board(real)
+    direct_vm.clear_mocks()
+    intro = "&lt;p&gt;We post pay on every role. " + token.upper() + "&lt;/p&gt;"
+    _board(direct_vm, intro)
+    c.verify_board(real)
+    assert direct_vm.run_validator() is True
+    p = c.get_pledge(real)
+    assert p["board_verified"] is True and p["board_name"] == "Stripe"
+    # the squatter's pledge is not verified by the owner's token
+    with direct_vm.expect_revert("TOKEN_NOT_FOUND"):
+        c.verify_board(squatter)
+    rows = c.pledges_for_board("stripe")
+    assert rows[0]["pledge_id"] == real and rows[0]["company"] == "Stripe"
+    assert rows[1]["pledge_id"] == squatter and rows[1]["board_verified"] is False and rows[1]["company"] == ""
+
+
+def test_board_verification_validator(direct_vm, direct_deploy, direct_alice):
+    c = deploy(direct_deploy)
+    pid = pledge(c, direct_vm, direct_alice, "stripe")
+    _board(direct_vm, c.board_token(pid))
+    c.verify_board(pid)
+    forged = {"name": "Stripe", "found": True}
+    assert direct_vm.run_validator(leader_result=forged) is True
+    direct_vm.clear_mocks()
+    _board(direct_vm, "")                                    # the validator does not see the token
+    assert direct_vm.run_validator(leader_result=forged) is False
+    direct_vm.clear_mocks()
+    _board(direct_vm, "", status=404)
+    assert direct_vm.run_validator(leader_error=Exception("BOARD_NOT_FOUND")) is True
+
+
+def test_closed_pledges_drop_out_of_the_lookup(direct_vm, direct_deploy, direct_alice):
+    c = deploy(direct_deploy, notice=0)
+    pid = pledge(c, direct_vm, direct_alice, "stripe")
+    direct_vm.sender = direct_alice
+    c.request_withdrawal(pid)
+    c.withdraw_pledge(pid)
+    assert c.pledges_for_board("stripe") == []
+    with direct_vm.expect_revert("PLEDGE_CLOSED"):
+        c.verify_board(pid)
+
+
+# --- Codex review: bad or partial evidence never opens a notice ----------------------
 
 def test_malformed_model_output_cannot_open_a_notice(direct_vm, direct_deploy, direct_alice, direct_bob):
     c = deploy(direct_deploy)

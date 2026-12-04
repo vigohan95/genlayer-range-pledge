@@ -345,6 +345,8 @@ class Pledge:
     upheld: u256
     cured: u256
     created_at: u256
+    board_verified: bool    # the board's own intro text carries this pledge's token
+    board_name: str         # the name Greenhouse shows for the board, read when verified
 
 
 @allow_storage
@@ -393,6 +395,43 @@ def _fetch_posting(board: str, job_id: int) -> dict | None:
     if not isinstance(raw, dict) or int(raw.get("id") or 0) != job_id:
         raise gl.vm.UserError("BAD_POSTING")
     return canonical_posting(raw)
+
+
+def _fetch_board(board: str) -> dict:
+    resp = gl.nondet.web.get(GREENHOUSE_API + board, headers={"Accept": "application/json",
+                                                             "User-Agent": "genlayer-range-pledge"})
+    if resp.status == 404:
+        raise gl.vm.UserError("BOARD_NOT_FOUND")
+    if resp.status != 200 or resp.body is None:
+        raise gl.vm.UserError("FETCH_FAILED " + str(resp.status))
+    try:
+        raw = json.loads(resp.body.decode("utf-8"))
+    except Exception:
+        raise gl.vm.UserError("BAD_JSON")
+    if not isinstance(raw, dict):
+        raise gl.vm.UserError("BAD_BOARD_JSON")
+    return {"name": str(raw.get("name") or "")[:120], "intro": posting_text(raw.get("content")).lower()}
+
+
+def _board_has_token(board: str, token: str) -> dict:
+    """Only whoever runs a Greenhouse board can edit its intro text. Every node reads it
+    and the answers must match exactly; no model involved."""
+
+    def leader_fn() -> dict:
+        b = _fetch_board(board)
+        return {"name": b["name"], "found": token in b["intro"]}
+
+    def validator_fn(leaders_res: gl.vm.Result) -> bool:
+        if not isinstance(leaders_res, gl.vm.Return):
+            leader_msg = getattr(leaders_res, "message", "")
+            try:
+                _fetch_board(board)
+                return False
+            except gl.vm.UserError as e:
+                return e.message == leader_msg
+        return leaders_res.calldata == leader_fn()
+
+    return gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
 
 
 def _facts(board: str, job_id: int, locations: list[str], max_ratio_pct: int) -> dict:
@@ -520,7 +559,7 @@ class RangePledge(gl.Contract):
     pledges: TreeMap[str, Pledge]
     notices: TreeMap[str, Notice]
     posting_notice: TreeMap[str, str]   # "<pledge>:<job id>" -> notice id (one live notice per posting)
-    board_pledge: TreeMap[str, str]     # board -> latest pledge id
+    board_pledges: TreeMap[str, str]    # board -> "0,4,7": every pledge ever made on it
     credits: TreeMap[Address, u256]     # pull payments
     cure_seconds: u256
     grace_seconds: u256
@@ -576,6 +615,9 @@ class RangePledge(gl.Contract):
             if key in self.posting_notice:
                 del self.posting_notice[key]
 
+    def _token(self, pledge_id: int) -> str:
+        return "rangepledge:" + gl.message.contract_address.as_hex.lower() + ":" + str(pledge_id)
+
     def _admissible(self, pledge_id: int, p: Pledge, job_id: int) -> str:
         if p.status == "CLOSED":
             return "PLEDGE_CLOSED"
@@ -625,8 +667,12 @@ class RangePledge(gl.Contract):
             upheld=u256(0),
             cured=u256(0),
             created_at=u256(_now()),
+            board_verified=False,
+            board_name="",
         )
-        self.board_pledge[board] = str(pid)
+        # Appended, never replaced: a later pledge by someone else can't hide an earlier one.
+        prev = self.board_pledges.get(board, "")
+        self.board_pledges[board] = str(pid) if len(prev) == 0 else prev + "," + str(pid)
         self.pledge_count = u256(pid + 1)
         return u256(pid)
 
@@ -665,6 +711,21 @@ class RangePledge(gl.Contract):
         p.status = "CLOSED"
         self._credit(p.sponsor, amount)
         return amount
+
+    @gl.public.write
+    def verify_board(self, pledge_id: u256) -> None:
+        """Prove the pledge comes from whoever runs the board: put board_token(pledge_id) in the
+        Greenhouse board's intro text, then call this (anyone can). Until then the pledge is
+        shown as made by its sponsor's address, with the company name unverified."""
+        pid = int(pledge_id)
+        p = self._pledge(pid)
+        if p.status == "CLOSED":
+            raise gl.vm.UserError("PLEDGE_CLOSED")
+        res = _board_has_token(p.board, self._token(pid))
+        if not res["found"]:
+            raise gl.vm.UserError("TOKEN_NOT_FOUND")
+        p.board_verified = True
+        p.board_name = res["name"]
 
     # ----- finders ------------------------------------------------------------
 
@@ -791,6 +852,8 @@ class RangePledge(gl.Contract):
             "upheld": int(p.upheld),
             "cured": int(p.cured),
             "created_at": int(p.created_at),
+            "board_verified": p.board_verified,
+            "board_name": p.board_name,
         }
 
     @gl.public.view
@@ -815,8 +878,31 @@ class RangePledge(gl.Contract):
         }
 
     @gl.public.view
-    def pledge_for_board(self, board: str) -> int:
-        return int(self.board_pledge[board]) if board in self.board_pledge else -1
+    def pledges_for_board(self, board: str) -> list:
+        """Live pledges on a board, board-verified first. Each one names its sponsor; a
+        company name on an unverified pledge is only what the sponsor typed."""
+        out = []
+        for key in self.board_pledges.get(board, "").split(","):
+            if len(key) == 0 or key not in self.pledges:
+                continue
+            p = self.pledges[key]
+            if p.status == "CLOSED":
+                continue
+            out.append({
+                "pledge_id": int(key),
+                "sponsor": p.sponsor.as_hex,
+                "board_verified": p.board_verified,
+                "company": p.board_name if p.board_verified else "",
+                "company_named_by_sponsor": p.company,
+                "status": p.status,
+                "balance": int(p.balance),
+            })
+        return [x for x in out if x["board_verified"]] + [x for x in out if not x["board_verified"]]
+
+    @gl.public.view
+    def board_token(self, pledge_id: u256) -> str:
+        self._pledge(int(pledge_id))
+        return self._token(int(pledge_id))
 
     @gl.public.view
     def get_credits(self, who: str) -> u256:
