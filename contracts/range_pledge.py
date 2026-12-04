@@ -40,7 +40,6 @@ GREENHOUSE_API = "https://boards-api.greenhouse.io/v1/boards/"
 CURE_SECONDS = 5 * 24 * 3600            # employer's window to fix a noticed posting
 GRACE_SECONDS = 14 * 24 * 3600          # postings older than the pledge get this long first
 WITHDRAW_NOTICE_SECONDS = 14 * 24 * 3600
-CLAIM_TTL_SECONDS = 12 * 24 * 3600      # an unresolvable notice can be expired after this
 MAX_TIMING_SECONDS = 365 * 24 * 3600
 MAX_TEXT_CHARS = 30000
 MIN_TEXT_CHARS = 80                     # less than this and there is no posting to read
@@ -355,14 +354,14 @@ class Notice:
     finder: Address
     job_id: u256
     filed_at: u256
-    status: str             # OPEN | UPHELD | CURED | VOID | EXPIRED
+    status: str             # OPEN | UPHELD | CURED
     filed_outcome: str      # MISSING | TOO_WIDE (only violations can be filed)
     filed_digest: str
     filed_title: str
     filed_quote: str        # the sentence the filing verdict rested on (TOO_WIDE only)
-    final_outcome: str
+    final_outcome: str      # set by confirm_cure: DISCLOSED | GONE | OUT_OF_SCOPE
     final_digest: str
-    final_quote: str        # the sentence the settlement rested on, never copied from the filing
+    final_quote: str        # the sentence the cure rested on, never copied from the filing
     paid: u256
     resolved_at: u256
 
@@ -526,22 +525,17 @@ class RangePledge(gl.Contract):
     cure_seconds: u256
     grace_seconds: u256
     notice_seconds: u256
-    claim_ttl_seconds: u256
 
     def __init__(self, cure_seconds: int = CURE_SECONDS, grace_seconds: int = GRACE_SECONDS,
-                 notice_seconds: int = WITHDRAW_NOTICE_SECONDS, claim_ttl_seconds: int = CLAIM_TTL_SECONDS):
-        for t in (cure_seconds, grace_seconds, notice_seconds, claim_ttl_seconds):
+                 notice_seconds: int = WITHDRAW_NOTICE_SECONDS):
+        for t in (cure_seconds, grace_seconds, notice_seconds):
             if t < 0 or t > MAX_TIMING_SECONDS:
                 raise gl.vm.UserError("BAD_TIMING")
-        # A notice must be resolvable for a while after its cure window before it can expire.
-        if claim_ttl_seconds <= cure_seconds:
-            raise gl.vm.UserError("BAD_TIMING")
         self.pledge_count = u256(0)
         self.notice_count = u256(0)
         self.cure_seconds = u256(cure_seconds)
         self.grace_seconds = u256(grace_seconds)
         self.notice_seconds = u256(notice_seconds)
-        self.claim_ttl_seconds = u256(claim_ttl_seconds)
 
     # ----- internal -------------------------------------------------------
 
@@ -575,8 +569,9 @@ class RangePledge(gl.Contract):
         n.paid = to_finder
         n.resolved_at = u256(_now())
         self._credit(n.finder, to_finder)
-        if status in ("VOID", "EXPIRED"):
-            # Nobody proved anything; the posting can be noticed again later.
+        if status == "CURED":
+            # The posting was put right. If it later loses its pay again, that is a new
+            # violation and can be noticed again. An UPHELD posting keeps its key: paid once.
             key = str(int(n.pledge_id)) + ":" + str(int(n.job_id))
             if key in self.posting_notice:
                 del self.posting_notice[key]
@@ -724,47 +719,43 @@ class RangePledge(gl.Contract):
         return u256(nid)
 
     @gl.public.write
+    def confirm_cure(self, notice_id: u256) -> str:
+        """Inside the cure window, anyone (normally the employer) asks the network to look at
+        the posting now. If it shows a range within the pledged width, was taken down, or no
+        longer lists a covered place, the cure is recorded and the finder gets the cure fee.
+        Otherwise this reverts and can be tried again until the window closes."""
+        n = self._notice(int(notice_id))
+        if n.status != "OPEN":
+            raise gl.vm.UserError("NOTICE_NOT_OPEN")
+        if _now() >= int(n.filed_at) + int(self.cure_seconds):
+            raise gl.vm.UserError("CURE_WINDOW_CLOSED")
+        p = self._pledge(int(n.pledge_id))
+        res = _check_posting(p.board, int(n.job_id), split_locations(p.locations),
+                             int(p.max_ratio_pct), p.company)
+        outcome = res["outcome"]
+        if outcome not in (DISCLOSED, GONE, OUT_OF_SCOPE):
+            raise gl.vm.UserError("NOT_CURED " + outcome)
+        n.final_outcome = outcome
+        n.final_digest = res["digest"]
+        n.final_quote = res["quote"]
+        p.cured = u256(p.cured + 1)
+        self._settle(n, p, "CURED", p.cure_fee)
+        return outcome
+
+    @gl.public.write
     def resolve_notice(self, notice_id: u256) -> str:
-        """After the cure window, look at the posting again and settle."""
+        """After the cure window: no cure was confirmed in time, so the finder is paid.
+        Deterministic on purpose. What counts is the state inside the window, not whatever
+        the posting looks like on the day somebody gets round to settling."""
         n = self._notice(int(notice_id))
         if n.status != "OPEN":
             raise gl.vm.UserError("NOTICE_NOT_OPEN")
         if _now() < int(n.filed_at) + int(self.cure_seconds):
             raise gl.vm.UserError("CURE_WINDOW_OPEN")
         p = self._pledge(int(n.pledge_id))
-        res = _check_posting(p.board, int(n.job_id), split_locations(p.locations),
-                             int(p.max_ratio_pct), p.company)
-        outcome = res["outcome"]
-        if outcome == UNCLEAR:
-            raise gl.vm.UserError("UNDETERMINED")
-        n.final_outcome = outcome
-        n.final_digest = res["digest"]
-        n.final_quote = res["quote"]
-
-        if outcome in VIOLATIONS:
-            p.upheld = u256(p.upheld + 1)
-            self._settle(n, p, "UPHELD", p.payout)
-        elif outcome in (DISCLOSED, GONE, OUT_OF_SCOPE):
-            # Fixed, taken down or no longer advertised for a covered place: the notice worked.
-            p.cured = u256(p.cured + 1)
-            self._settle(n, p, "CURED", p.cure_fee)
-        else:
-            # UNVERIFIED: the model claims a range code can't confirm. Nobody is paid.
-            self._settle(n, p, "VOID", u256(0))
-        return outcome
-
-    @gl.public.write
-    def expire_notice(self, notice_id: u256) -> None:
-        """Close a notice the network never managed to resolve (Greenhouse kept failing).
-        A failed resolve reverts, so time is the bound: after claim_ttl_seconds anyone may close it."""
-        n = self._notice(int(notice_id))
-        if n.status != "OPEN":
-            raise gl.vm.UserError("NOTICE_NOT_OPEN")
-        if _now() < int(n.filed_at) + int(self.claim_ttl_seconds):
-            raise gl.vm.UserError("NOTICE_NOT_STALE")
-        p = self._pledge(int(n.pledge_id))
-        n.final_outcome = "EVIDENCE_UNAVAILABLE"
-        self._settle(n, p, "EXPIRED", u256(0))
+        p.upheld = u256(p.upheld + 1)
+        self._settle(n, p, "UPHELD", p.payout)
+        return "UPHELD"
 
     # ----- payouts --------------------------------------------------------------
 
@@ -841,5 +832,4 @@ class RangePledge(gl.Contract):
             "cure_seconds": int(self.cure_seconds),
             "grace_seconds": int(self.grace_seconds),
             "notice_seconds": int(self.notice_seconds),
-            "claim_ttl_seconds": int(self.claim_ttl_seconds),
         }

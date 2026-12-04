@@ -21,8 +21,8 @@ def warp(vm, seconds):
     vm.warp(later(vm, seconds))
 
 
-def deploy(direct_deploy, *, cure=5 * DAY, grace=0, notice=14 * DAY, ttl=12 * DAY):
-    return direct_deploy(CONTRACT, cure, grace, notice, ttl)
+def deploy(direct_deploy, *, cure=5 * DAY, grace=0, notice=14 * DAY):
+    return direct_deploy(CONTRACT, cure, grace, notice)
 
 
 def pledge(c, vm, sponsor, board, *, locations="united states|san francisco|new york",
