@@ -285,28 +285,26 @@ def normalize_judgement(raw: typing.Any, text: str, truncated: bool, max_ratio_p
     MISSING pays money, so it needs a well-formed, unambiguous "no" about the whole
     posting. Anything else that isn't a checkable "yes" is UNCLEAR: the transaction
     reverts and can be retried, nobody is paid on it."""
-    unclear = {"outcome": UNCLEAR, "quote": "", "low": 0, "high": 0, "rationale": ""}
+    unclear = {"outcome": UNCLEAR, "quote": "", "low": 0, "high": 0}
     if not isinstance(raw, dict):
         return unclear
     d = raw.get("disclosed")
     q = raw.get("quote", "")
-    r = raw.get("rationale", "")
-    if not isinstance(d, bool) or not isinstance(q, str) or not isinstance(r, str):
+    if not isinstance(d, bool) or not isinstance(q, str):
         return unclear
     quote = _squash(q)
-    rationale = r[:300]
     if not d:
         # A "no" that still quotes something contradicts itself. A "no" about a
         # posting we only saw part of says nothing about the part we cut off.
         if len(quote) > 0 or truncated or len(text) < MIN_TEXT_CHARS:
             return unclear
-        return {"outcome": MISSING, "quote": "", "low": 0, "high": 0, "rationale": rationale}
+        return {"outcome": MISSING, "quote": "", "low": 0, "high": 0}
     if len(quote) < MIN_QUOTE_CHARS or len(quote) > MAX_QUOTE_CHARS or quote not in text:
-        return {"outcome": UNVERIFIED, "quote": "", "low": 0, "high": 0, "rationale": rationale}
+        return {"outcome": UNVERIFIED, "quote": "", "low": 0, "high": 0}
     res = pay_outcome(parse_pay(quote), max_ratio_pct)
     if res["outcome"] in (UNVERIFIED, UNCLEAR):
-        return {"outcome": res["outcome"], "quote": "", "low": 0, "high": 0, "rationale": rationale}
-    return {"outcome": res["outcome"], "quote": quote, "low": res["low"], "high": res["high"], "rationale": rationale}
+        return {"outcome": res["outcome"], "quote": "", "low": 0, "high": 0}
+    return {"outcome": res["outcome"], "quote": quote, "low": res["low"], "high": res["high"]}
 
 
 def build_prompt(company: str, posting: dict) -> str:
@@ -361,10 +359,10 @@ class Notice:
     filed_outcome: str      # MISSING | TOO_WIDE (only violations can be filed)
     filed_digest: str
     filed_title: str
+    filed_quote: str        # the sentence the filing verdict rested on (TOO_WIDE only)
     final_outcome: str
     final_digest: str
-    quote: str
-    rationale: str
+    final_quote: str        # the sentence the settlement rested on, never copied from the filing
     paid: u256
     resolved_at: u256
 
@@ -415,20 +413,48 @@ def _facts(board: str, job_id: int, locations: list[str], max_ratio_pct: int) ->
     return dict(base, outcome="", needs_model=True)
 
 
+RESULT_KEYS = ("outcome", "digest", "title", "first_published", "source", "quote", "low", "high")
+OUTCOMES = (DISCLOSED, TOO_WIDE, MISSING, UNVERIFIED, UNCLEAR, GONE, OUT_OF_SCOPE)
+
+
+def _is_int(v: typing.Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def result_shape_ok(r: typing.Any) -> bool:
+    """Exactly the fields a result may carry, with the right types and sizes.
+    Whatever the leader returns is what gets stored, so nothing extra rides along."""
+    if not isinstance(r, dict) or sorted(r.keys()) != sorted(RESULT_KEYS):
+        return False
+    if r["outcome"] not in OUTCOMES or r["source"] not in ("CODE", "MODEL"):
+        return False
+    for k, cap in (("digest", 64), ("title", 200), ("first_published", 40), ("quote", MAX_QUOTE_CHARS)):
+        if not isinstance(r[k], str) or len(r[k]) > cap:
+            return False
+    if not _is_int(r["low"]) or not _is_int(r["high"]):
+        return False
+    # Only a disclosure verdict carries a quote and figures.
+    if r["outcome"] not in (DISCLOSED, TOO_WIDE) and (len(r["quote"]) > 0 or r["low"] != 0 or r["high"] != 0):
+        return False
+    return True
+
+
 def _check_posting(board: str, job_id: int, locations: list[str], max_ratio_pct: int, company: str) -> dict:
     """Leader and validators both run this; validators compare the result."""
 
+    def base(f: dict) -> dict:
+        return {"outcome": f["outcome"], "digest": f["digest"], "title": f["title"],
+                "first_published": f["first_published"], "source": "CODE",
+                "quote": "", "low": 0, "high": 0}
+
     def leader_fn() -> dict:
         f = _facts(board, job_id, locations, max_ratio_pct)
-        res = {"outcome": f["outcome"], "digest": f["digest"], "title": f["title"],
-               "first_published": f["first_published"], "source": "CODE",
-               "quote": "", "low": 0, "high": 0, "rationale": ""}
+        res = base(f)
         if not f["needs_model"]:
             return res
         raw = gl.nondet.exec_prompt(build_prompt(company, f["posting"]), response_format="json")
         j = normalize_judgement(raw, f["posting"]["text"], f["posting"]["truncated"], max_ratio_pct)
-        res.update(outcome=j["outcome"], quote=j["quote"], low=j["low"], high=j["high"],
-                   rationale=j["rationale"], source="MODEL")
+        res.update(outcome=j["outcome"], quote=j["quote"], low=j["low"], high=j["high"], source="MODEL")
         return res
 
     def validator_fn(leaders_res: gl.vm.Result) -> bool:
@@ -442,33 +468,47 @@ def _check_posting(board: str, job_id: int, locations: list[str], max_ratio_pct:
             except gl.vm.UserError as e:
                 return e.message == leader_msg
         leader = leaders_res.calldata
-        if not isinstance(leader, dict):
+        if not result_shape_ok(leader):
             return False
         f = _facts(board, job_id, locations, max_ratio_pct)
-        # 1. Same posting bytes, same code-decided facts.
-        for k in ("digest", "title", "first_published"):
-            if leader.get(k) != f[k]:
-                return False
+        mine = base(f)
+        # 1. Same posting bytes, same code-decided facts. Code-decided results must match exactly.
         if not f["needs_model"]:
-            return leader.get("outcome") == f["outcome"] and leader.get("source") == "CODE"
-        if leader.get("source") != "MODEL":
+            return leader == mine
+        for k in ("digest", "title", "first_published"):
+            if leader[k] != mine[k]:
+                return False
+        if leader["source"] != "MODEL":
             return False
         text = f["posting"]["text"]
-        # 2. A leader that says "disclosed" must quote the posting, and its numbers must add up.
-        if leader.get("outcome") in (DISCLOSED, TOO_WIDE):
-            q = leader.get("quote")
-            if not isinstance(q, str) or len(q) < MIN_QUOTE_CHARS or q not in text:
+        # 2. A leader that says "disclosed" must quote the posting, and code must read the
+        #    same verdict and figures out of that quote.
+        leader_pay = []
+        if leader["outcome"] in (DISCLOSED, TOO_WIDE):
+            q = leader["quote"]
+            if len(q) < MIN_QUOTE_CHARS or q not in text:
                 return False
-            r = pay_outcome(parse_pay(q), max_ratio_pct)
-            if r["outcome"] != leader.get("outcome") or r["low"] != leader.get("low") or r["high"] != leader.get("high"):
+            pay = parse_pay(q)
+            r = pay_outcome(pay, max_ratio_pct)
+            if r["outcome"] != leader["outcome"] or r["low"] != leader["low"] or r["high"] != leader["high"]:
                 return False
-        # 3. Our own model answers the same question; the outcome must match.
-        mine = normalize_judgement(
+            leader_pay = pay["items"]
+        # 3. Our own model answers the same question. The outcome must match, and when the
+        #    verdict rests on figures, our own quote must state the same figures: agreeing that
+        #    "some pay is shown" is not enough if the two quotes point at different numbers.
+        own = normalize_judgement(
             gl.nondet.exec_prompt(build_prompt(company, f["posting"]), response_format="json"),
             text, f["posting"]["truncated"], max_ratio_pct)
-        return mine["outcome"] == leader.get("outcome")
+        if own["outcome"] != leader["outcome"]:
+            return False
+        if leader["outcome"] in (DISCLOSED, TOO_WIDE):
+            return parse_pay(own["quote"])["items"] == leader_pay
+        return True
 
-    return gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+    res = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+    if not result_shape_ok(res):
+        raise gl.vm.UserError("BAD_RESULT")
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -672,10 +712,10 @@ class RangePledge(gl.Contract):
             filed_outcome=outcome,
             filed_digest=res["digest"],
             filed_title=res["title"],
+            filed_quote=res["quote"],
             final_outcome="",
             final_digest="",
-            quote=res["quote"],
-            rationale=res["rationale"],
+            final_quote="",
             paid=u256(0),
             resolved_at=u256(0),
         )
@@ -699,10 +739,7 @@ class RangePledge(gl.Contract):
             raise gl.vm.UserError("UNDETERMINED")
         n.final_outcome = outcome
         n.final_digest = res["digest"]
-        if len(res["quote"]) > 0:
-            n.quote = res["quote"]
-        if len(res["rationale"]) > 0:
-            n.rationale = res["rationale"]
+        n.final_quote = res["quote"]
 
         if outcome in VIOLATIONS:
             p.upheld = u256(p.upheld + 1)
@@ -780,8 +817,8 @@ class RangePledge(gl.Contract):
             "filed_title": n.filed_title,
             "final_outcome": n.final_outcome,
             "final_digest": n.final_digest,
-            "quote": n.quote,
-            "rationale": n.rationale,
+            "filed_quote": n.filed_quote,
+            "final_quote": n.final_quote,
             "paid": int(n.paid),
             "resolved_at": int(n.resolved_at),
         }

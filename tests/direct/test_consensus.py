@@ -6,6 +6,7 @@ the way a disagreeing node would see it.
 """
 
 import copy
+import json
 
 import pytest
 
@@ -115,3 +116,63 @@ def test_leader_error_is_agreed_only_if_we_fail_the_same_way(direct_vm, missing)
     mock_posting(direct_vm, *STRIPE)
     mock_model(direct_vm, False)
     assert direct_vm.run_validator(leader_error=Exception("FETCH_FAILED 503")) is False
+
+
+# --- Codex review: the whole result is checked, not just outcome and source ---------
+
+@pytest.mark.parametrize("change", [
+    {"rationale": "the employer is acting in bad faith"},      # free text riding along into storage
+    {"low": "0"},
+    {"low": True},
+    {"high": -1},
+    {"quote": "x" * 401},
+    {"title": 7},
+    {"outcome": "PAID"},
+    {"source": "ORACLE"},
+])
+def test_validator_rejects_a_malformed_missing_result(direct_vm, missing, change):
+    forged = copy.deepcopy(missing)
+    forged.update(change)
+    assert direct_vm.run_validator(leader_result=forged) is False
+
+
+def test_validator_rejects_a_missing_verdict_that_carries_a_quote(direct_vm, missing):
+    forged = copy.deepcopy(missing)
+    forged["quote"] = "Account Executive, AI Sales"
+    assert direct_vm.run_validator(leader_result=forged) is False
+    forged = copy.deepcopy(missing)
+    forged["high"] = 100
+    assert direct_vm.run_validator(leader_result=forged) is False
+
+
+def test_validator_rejects_a_dropped_field(direct_vm, missing):
+    forged = copy.deepcopy(missing)
+    del forged["first_published"]
+    assert direct_vm.run_validator(leader_result=forged) is False
+
+
+def test_validator_rejects_extra_fields_on_a_code_verdict(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid = pledge(c, direct_vm, direct_alice, "airbnb", ratio=110)
+    mock_posting(direct_vm, *AIRBNB)
+    notice(c, direct_vm, direct_bob, pid, AIRBNB[1])
+    leader = direct_vm._captured_validators[-1][0]
+    forged = copy.deepcopy(leader)
+    forged["quote"] = "Pay Range $111,000 - $130,000"   # code verdicts carry no quote
+    assert direct_vm.run_validator(leader_result=forged) is False
+
+
+def test_validator_needs_its_own_quote_to_state_the_same_pay(direct_vm, direct_deploy, direct_alice, direct_bob):
+    """Both models say TOO_WIDE, but they point at different figures: no agreement."""
+    c = deploy(direct_deploy)
+    pid = pledge(c, direct_vm, direct_alice, "reddit", ratio=110)
+    extra = "&lt;p&gt;Hourly contractors in this team are paid $40.00 - $60.00 per hour.&lt;/p&gt;"
+    raw = edited_posting(*REDDIT, content=json.loads(edited_posting(*REDDIT))["content"] + extra)
+    mock_posting(direct_vm, *REDDIT, body=raw)
+    mock_model(direct_vm, True, REDDIT_QUOTE)
+    notice(c, direct_vm, direct_bob, pid, REDDIT[1])
+    assert direct_vm.run_validator() is True
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *REDDIT, body=raw)
+    mock_model(direct_vm, True, "Hourly contractors in this team are paid $40.00 - $60.00 per hour.")
+    assert direct_vm.run_validator() is False

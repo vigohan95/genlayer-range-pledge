@@ -63,7 +63,8 @@ def test_range_wider_than_pledged_is_a_violation(direct_vm, direct_deploy, direc
     mock_model(direct_vm, True, REDDIT_QUOTE)
     nid = notice(c, direct_vm, direct_bob, pid, REDDIT[1])
     n = c.get_notice(nid)
-    assert n["status"] == "OPEN" and n["filed_outcome"] == "TOO_WIDE" and n["quote"] == REDDIT_QUOTE
+    assert n["status"] == "OPEN" and n["filed_outcome"] == "TOO_WIDE" and n["filed_quote"] == REDDIT_QUOTE
+    assert n["final_quote"] == ""
 
 
 def test_missing_pay_still_missing_after_cure_window_pays_finder(direct_vm, direct_deploy, direct_alice, direct_bob):
