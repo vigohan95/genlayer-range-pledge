@@ -450,3 +450,60 @@ def test_demo_run_upheld_cured_and_payouts_add_up(direct_vm, direct_deploy, dire
                    hexaddr(direct_bob): PAYOUT, hexaddr(direct_charlie): CURE_FEE}
     assert sum(t["EthSend"]["value"] for t in transfers if "EthSend" in t) == 10 * GEN
     assert owed(c, [direct_alice, direct_bob, direct_charlie]) == 0
+
+
+# --- Codex review, round 2 ------------------------------------------------------------
+
+def test_cure_fee_is_paid_once_per_posting(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid, first = _open_stripe_notice(c, direct_vm, direct_alice, direct_bob)
+    fixed = edited_posting(*STRIPE, pay_input_ranges=STRIPE_FIXED)
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE, body=fixed)
+    assert c.confirm_cure(first) == "DISCLOSED"
+    # range pulled, noticed again, range restored: the notice closes but pays nothing
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE)
+    mock_model(direct_vm, False)
+    second = notice(c, direct_vm, direct_bob, pid, STRIPE[1])
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE, body=fixed)
+    assert c.confirm_cure(second) == "DISCLOSED"
+    assert c.get_notice(first)["paid"] == CURE_FEE and c.get_notice(second)["paid"] == 0
+    p = c.get_pledge(pid)
+    assert p["reserved"] == 0 and p["open_notices"] == 0 and p["cured"] == 2
+    assert c.get_credits(hexaddr(direct_bob)) == CURE_FEE
+    assert owed(c, [direct_alice, direct_bob]) == 10 * GEN
+
+
+def test_a_posting_with_no_place_listed_is_not_a_cure(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid, nid = _open_stripe_notice(c, direct_vm, direct_alice, direct_bob)
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE, body=edited_posting(*STRIPE, location=None, offices=[]))
+    with direct_vm.expect_revert("NOT_CURED UNCLEAR"):
+        c.confirm_cure(nid)
+
+
+def test_a_cut_off_posting_cannot_be_cured_by_a_quote(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid, nid = _open_stripe_notice(c, direct_vm, direct_alice, direct_bob)
+    raw = json.loads(edited_posting(*STRIPE))
+    raw["content"] = "&lt;p&gt;Base pay: $150,000 - $170,000 per year.&lt;/p&gt;" + raw["content"] +         ("&lt;p&gt;" + "x" * 50 + "&lt;/p&gt;") * 700
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE, body=json.dumps(raw))
+    mock_model(direct_vm, True, "Base pay: $150,000 - $170,000 per year.")
+    with direct_vm.expect_revert("NOT_CURED UNCLEAR"):
+        c.confirm_cure(nid)
+
+
+def test_token_for_pledge_1_does_not_verify_pledge_10(direct_vm, direct_deploy, direct_alice):
+    c = deploy(direct_deploy)
+    for _ in range(11):
+        pledge(c, direct_vm, direct_alice, "stripe")
+    _board(direct_vm, c.board_token(10))
+    with direct_vm.expect_revert("TOKEN_NOT_FOUND"):
+        c.verify_board(1)
+    c.verify_board(10)
+    assert c.get_pledge(10)["board_verified"] is True and c.get_pledge(1)["board_verified"] is False
+    assert c.get_pledge(1)["company"] == "" and c.get_pledge(1)["company_named_by_sponsor"] == "Stripe"
