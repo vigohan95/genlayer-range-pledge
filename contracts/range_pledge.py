@@ -3,13 +3,14 @@
 RangePledge: an employer puts GEN behind "every job we post shows its pay".
 
 Pay-transparency rules (Colorado, New York City, California, Washington and
-others) ask job postings to carry a good-faith pay range. Enforcement is slow
-and mostly by lawsuit. RangePledge is the voluntary, cheap version: an
+others) ask job postings to carry a good-faith pay range. RangePledge is a
+voluntary version with money on it: an
 employer (or anyone sponsoring them) bonds one public Greenhouse job board and
 names the locations it covers. Anyone who finds a covered posting without a
-range files a notice. The employer then has a cure window, the same idea as
-Washington's 2025 notice-and-cure rule (SSB 5408: five business days). Fixed in time, the finder gets a small
-cure fee. Still missing after the window, the finder is paid from the bond.
+range files a notice. The employer then has a cure window, borrowed from
+Washington's 2025 notice-and-cure rule (SSB 5408). A fix confirmed on chain
+inside the window pays the finder a small cure fee. No confirmed fix by the
+end of the window, the finder is paid from the bond.
 
 Code decides what code can decide: the board and job id, the posting digest,
 location scope, the grace period for postings older than the pledge, the

@@ -410,3 +410,43 @@ def test_moving_out_of_scope_is_recorded_as_its_own_kind_of_cure(direct_vm, dire
     assert c.confirm_cure(nid) == "OUT_OF_SCOPE"
     n = c.get_notice(nid)
     assert n["status"] == "CURED" and n["final_outcome"] == "OUT_OF_SCOPE" and n["final_quote"] == ""
+
+
+# --- The Studionet demo, rehearsed locally: same short timings, same order of calls -----
+
+def test_demo_run_upheld_cured_and_payouts_add_up(direct_vm, direct_deploy, direct_alice, direct_bob,
+                                                  direct_charlie, transfers):
+    c = deploy(direct_deploy, cure=600, grace=0, notice=600)
+    pid = pledge(c, direct_vm, direct_alice, "stripe")
+    _board(direct_vm, c.board_token(pid))
+    c.verify_board(pid)
+
+    # 1. A real posting with no pay figure: noticed, nobody cures it, finder is paid.
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE)
+    mock_model(direct_vm, False)
+    upheld = notice(c, direct_vm, direct_bob, pid, STRIPE[1])
+    # 2. A second posting (same body under another id), fixed inside the window.
+    other = 8138045
+    mock_posting(direct_vm, "stripe", other, body=edited_posting(*STRIPE, id=other))
+    cured = notice(c, direct_vm, direct_charlie, pid, other)
+    warp(direct_vm, 300)
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, "stripe", other, body=edited_posting(*STRIPE, id=other, pay_input_ranges=STRIPE_FIXED))
+    direct_vm.sender = direct_alice
+    assert c.confirm_cure(cured) == "DISCLOSED"
+    warp(direct_vm, 300)
+    assert c.resolve_notice(upheld) == "UPHELD"
+
+    direct_vm.sender = direct_alice
+    c.request_withdrawal(pid)
+    warp(direct_vm, 600)
+    assert c.withdraw_pledge(pid) == 10 * GEN - PAYOUT - CURE_FEE
+    got = {}
+    for who in (direct_alice, direct_bob, direct_charlie):
+        direct_vm.sender = who
+        got[hexaddr(who)] = c.withdraw_credits()
+    assert got == {hexaddr(direct_alice): 10 * GEN - PAYOUT - CURE_FEE,
+                   hexaddr(direct_bob): PAYOUT, hexaddr(direct_charlie): CURE_FEE}
+    assert sum(t["EthSend"]["value"] for t in transfers if "EthSend" in t) == 10 * GEN
+    assert owed(c, [direct_alice, direct_bob, direct_charlie]) == 0

@@ -6,23 +6,26 @@ A GenLayer Intelligent Contract (Python, GenVM). Validators read the posting str
 
 ```
 sponsor ── create_pledge(board, company, locations, max_ratio, payout, cure_fee) + GEN ──► ACTIVE
+board owner ─ put board_token(pledge) in the Greenhouse board intro, call verify_board ──► verified
 finder ─── file_notice(pledge, job_id) ──► validators fetch the posting now
-              ├─ has a range within the pledged width / gone / not a covered location → reverts
+              ├─ range within the pledged width / gone / not a covered place → reverts
+              ├─ can't tell (bad model output, cut-off text, foreign currency) → reverts, try again
               └─ no pay, or a range wider than pledged → notice OPEN, payout + cure fee reserved
-anyone ─── resolve_notice(notice)  after the cure window (default 5 days) ──► fetch again
-              ├─ still MISSING / TOO_WIDE           → finder gets the payout        (UPHELD)
-              ├─ range added, posting taken down,
-              │  or no longer in a covered place    → finder gets the cure fee      (CURED)
-              └─ model says "disclosed" but its quote
-                 or numbers don't check out         → nobody is paid               (VOID)
-anyone ─── expire_notice(notice)  after the TTL if Greenhouse never answered → reservation released (EXPIRED)
+anyone ─── confirm_cure(notice)  inside the cure window (default 5 days) ──► fetch again
+              ├─ range added       → CURED, final_outcome DISCLOSED; finder gets the cure fee
+              ├─ posting removed   → CURED, final_outcome GONE
+              ├─ no longer lists a covered place → CURED, final_outcome OUT_OF_SCOPE
+              └─ anything else     → reverts; can be retried until the window closes
+anyone ─── resolve_notice(notice) after the window, no cure confirmed ──► UPHELD, finder gets the payout
 sponsor ── request_withdrawal → 14-day exit notice → withdraw_pledge (blocked while notices are open)
 everyone ─ withdraw_credits()  (pull payments)
 ```
 
+A cure counts when the network sees it inside the window. Fixing the posting a day late doesn't turn an UPHELD into a CURED, and pulling the range again after a confirmed cure doesn't undo it; it just makes the posting noticeable again as a new violation. A posting is paid out on at most once.
+
 ## Why
 
-Colorado, New York City, California, Washington and others ask job postings to carry a good-faith pay range. Enforcement is slow and mostly by lawsuit, and postings still go up without one. Washington's 2025 amendment (SSB 5408, in force since July 27, 2025) added a notice-and-cure step: anyone can send written notice, and an employer that corrects the posting within five business days owes no penalty for it. RangePledge is that loop as a voluntary public promise with money on it. It is not legal advice and says nothing about whether any posting breaks any law.
+Colorado, New York City, California, Washington and others ask job postings to carry a good-faith pay range, and postings still go up without one. Washington's SSB 5408 (in force July 27, 2025) added a notice-and-cure step for postings made before July 27, 2027 by employers with 15 or more staff: anyone can send written notice, and if the employer fixes the posting within five business days of receiving it, no penalty or damages can be awarded for that posting. RangePledge borrows that shape as a voluntary promise with money on it. The window here is 120 hours from the on-chain notice, and the width cap, finder fee and takedown rule are the sponsor's own terms, not the statute's. It is not legal advice and says nothing about whether any posting breaks any law.
 
 What makes this a GenLayer job: "does this text state the pay for this role" is a reading question. Postings bury ranges in the last paragraph, quote a weekly stipend, list compute budgets in dollars, or say "competitive". Code can't settle that; one oracle shouldn't.
 
@@ -33,10 +36,18 @@ Code, reproduced exactly by every node:
 - a digest over the fields that matter (title, location, offices, first_published, structured ranges, text). `updated_at` is left out, Greenhouse bumps it for internal edits
 - location scope: the pledge's location keywords against the posting's location and office records
 - Greenhouse's own `pay_input_ranges`: a USD range there decides the case without any model
+- an empty posting body can't be judged, so it reverts instead of reading as "no pay"
 - grace period: postings published before the pledge can't be noticed for the first 14 days
+- reading the figures out of a quoted sentence, in integer cents: closed ranges (`$90k–120k`, `90,000–120,000 USD`), fixed amounts, one-sided figures (`up to $150,000`, `$120k+`, counted as too wide), non-USD dollars (`CA$`, `A$`) and mixed pay periods (both unclear). Two ranges in one sentence are tested one by one, never folded into one min/max
 - the width rule (`max_ratio_pct`, 150 = top of range at most 1.5x the bottom), all reservations and payouts
 
-The model answers one question, as JSON: disclosed or not, and the exact sentence that states the pay. The sentence has to appear in the posting. Code parses the dollar amounts out of it and applies the width rule. A validator re-fetches, checks the digest and the code-decided facts, checks the leader's quote and numbers, then asks its own model and must reach the same outcome.
+The model answers one question, as JSON: disclosed or not, and the exact sentence that states the pay. Only a well-formed `false` with no quote, about a posting we read in full, counts as "no pay". Anything malformed, contradictory or about a cut-off posting is UNCLEAR and the transaction reverts. A "yes" has to quote the posting word for word, and code reads the figures out of that quote.
+
+A validator re-fetches and checks the leader's whole result: exactly these fields, right types and sizes, the same digest and code-decided facts, a quote that's really in the posting and gives the same verdict and figures. Then it asks its own model. Same outcome is required, and when the verdict rests on figures, its own quote has to state the same figures. Two models agreeing "there's a range" while pointing at different numbers is a disagreement.
+
+## Who is behind a pledge
+
+Anyone can fund a pledge on any board, so a pledge on its own is "this address promises", not "this employer promises". `pledges_for_board(board)` lists every live pledge on the board with its sponsor address; a later pledge never hides an earlier one. To show it's the employer, whoever runs the board puts `board_token(pledge_id)` in the Greenhouse board's intro text and anyone calls `verify_board`. Validators read the board, no model involved. Verified pledges are listed first, with the board name Greenhouse shows; unverified ones only carry the company name the sponsor typed, labelled as such.
 
 ## Real postings in the tests
 
@@ -57,14 +68,17 @@ None of these companies has a pledge here; the fixtures are just real shapes of 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 genvm-lint check contracts/range_pledge.py
-pytest                                                   # direct-mode tests
+pytest                                                   # 65 direct-mode tests
 RANGE_PLEDGE_LIVE=1 pytest tests/direct/test_live_greenhouse.py -s   # opt-in: real Greenhouse, model mocked
 ```
+
+`test_demo_run_upheld_cured_and_payouts_add_up` is the Studio run done locally: 10-minute cure window, one posting left as is (UPHELD), one fixed inside the window (CURED), exit, then every party withdraws and the transfers add up to the bond.
 
 ## Limits
 
 - Greenhouse only. Lever and Ashby have similar public APIs; adding one means another fetch-and-normalise function.
-- The contract can't check that the sponsor actually runs the board. A pledge means most when the employer funds it and links to it from its careers page.
-- Changing a posting's location to something outside the pledge counts as a cure. That's deliberate (it's no longer advertised there) but it is a way out.
+- A cure has to be confirmed by a transaction inside the window. If Greenhouse is down for the whole window, the employer can't confirm and the notice is upheld. Five days makes that unlikely, not impossible.
+- Moving a posting's location outside the pledge counts as a cure. It is recorded as OUT_OF_SCOPE, separate from a real fix, so anyone reading the record can tell the two apart.
+- Location matching is keyword matching on Greenhouse's location and office fields. A structured range is taken as the posting's pay without checking which office it was written for.
 
 MIT licensed.
