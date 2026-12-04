@@ -43,6 +43,7 @@ WITHDRAW_NOTICE_SECONDS = 14 * 24 * 3600
 CLAIM_TTL_SECONDS = 12 * 24 * 3600      # an unresolvable notice can be expired after this
 MAX_TIMING_SECONDS = 365 * 24 * 3600
 MAX_TEXT_CHARS = 30000
+MIN_TEXT_CHARS = 80                     # less than this and there is no posting to read
 MAX_LOCATIONS = 8
 MIN_QUOTE_CHARS = 8
 MAX_QUOTE_CHARS = 400
@@ -54,7 +55,8 @@ DISCLOSED = "DISCLOSED"      # a range (or fixed pay) within the pledged width
 TOO_WIDE = "TOO_WIDE"        # a range, but wider than the pledge allows
 MISSING = "MISSING"          # no pay for this role in the posting
 UNVERIFIED = "UNVERIFIED"    # the model said "disclosed" but its quote or numbers don't check out
-UNCLEAR = "UNCLEAR"          # can't be settled from this evidence (foreign currency, mixed periods)
+UNCLEAR = "UNCLEAR"          # can't be settled from this evidence: bad model output, cut-off or
+                             # empty text, foreign currency, mixed pay periods. Always reverts.
 GONE = "GONE"                # Greenhouse has no such posting on this board
 OUT_OF_SCOPE = "OUT_OF_SCOPE"  # the posting's locations match none of the pledged ones
 VIOLATIONS = (MISSING, TOO_WIDE)
@@ -277,25 +279,34 @@ def _squash(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def normalize_judgement(raw: typing.Any, text: str, max_ratio_pct: int) -> dict:
-    """Turn the model's answer into an outcome code can stand behind."""
-    disclosed = False
-    quote = ""
-    rationale = ""
-    if isinstance(raw, dict):
-        disclosed = raw.get("disclosed") is True
-        q = raw.get("quote")
-        quote = _squash(q)[:MAX_QUOTE_CHARS] if isinstance(q, str) else ""
-        r = raw.get("rationale")
-        rationale = r[:300] if isinstance(r, str) else ""
-    if not disclosed:
+def normalize_judgement(raw: typing.Any, text: str, truncated: bool, max_ratio_pct: int) -> dict:
+    """Turn the model's answer into an outcome code can stand behind.
+
+    MISSING pays money, so it needs a well-formed, unambiguous "no" about the whole
+    posting. Anything else that isn't a checkable "yes" is UNCLEAR: the transaction
+    reverts and can be retried, nobody is paid on it."""
+    unclear = {"outcome": UNCLEAR, "quote": "", "low": 0, "high": 0, "rationale": ""}
+    if not isinstance(raw, dict):
+        return unclear
+    d = raw.get("disclosed")
+    q = raw.get("quote", "")
+    r = raw.get("rationale", "")
+    if not isinstance(d, bool) or not isinstance(q, str) or not isinstance(r, str):
+        return unclear
+    quote = _squash(q)
+    rationale = r[:300]
+    if not d:
+        # A "no" that still quotes something contradicts itself. A "no" about a
+        # posting we only saw part of says nothing about the part we cut off.
+        if len(quote) > 0 or truncated or len(text) < MIN_TEXT_CHARS:
+            return unclear
         return {"outcome": MISSING, "quote": "", "low": 0, "high": 0, "rationale": rationale}
-    if len(quote) < MIN_QUOTE_CHARS or quote not in text:
+    if len(quote) < MIN_QUOTE_CHARS or len(quote) > MAX_QUOTE_CHARS or quote not in text:
         return {"outcome": UNVERIFIED, "quote": "", "low": 0, "high": 0, "rationale": rationale}
-    r = pay_outcome(parse_pay(quote), max_ratio_pct)
-    if r["outcome"] in (UNVERIFIED, UNCLEAR):
-        return {"outcome": r["outcome"], "quote": "", "low": 0, "high": 0, "rationale": rationale}
-    return {"outcome": r["outcome"], "quote": quote, "low": r["low"], "high": r["high"], "rationale": rationale}
+    res = pay_outcome(parse_pay(quote), max_ratio_pct)
+    if res["outcome"] in (UNVERIFIED, UNCLEAR):
+        return {"outcome": res["outcome"], "quote": "", "low": 0, "high": 0, "rationale": rationale}
+    return {"outcome": res["outcome"], "quote": quote, "low": res["low"], "high": res["high"], "rationale": rationale}
 
 
 def build_prompt(company: str, posting: dict) -> str:
@@ -399,6 +410,8 @@ def _facts(board: str, job_id: int, locations: list[str], max_ratio_pct: int) ->
     decided = assess_structured(posting["structured"], max_ratio_pct)
     if len(decided) > 0:
         return dict(base, outcome=decided, needs_model=False)
+    if len(posting["text"]) < MIN_TEXT_CHARS:
+        return dict(base, outcome=UNCLEAR, needs_model=False)
     return dict(base, outcome="", needs_model=True)
 
 
@@ -413,7 +426,7 @@ def _check_posting(board: str, job_id: int, locations: list[str], max_ratio_pct:
         if not f["needs_model"]:
             return res
         raw = gl.nondet.exec_prompt(build_prompt(company, f["posting"]), response_format="json")
-        j = normalize_judgement(raw, f["posting"]["text"], max_ratio_pct)
+        j = normalize_judgement(raw, f["posting"]["text"], f["posting"]["truncated"], max_ratio_pct)
         res.update(outcome=j["outcome"], quote=j["quote"], low=j["low"], high=j["high"],
                    rationale=j["rationale"], source="MODEL")
         return res
@@ -452,7 +465,7 @@ def _check_posting(board: str, job_id: int, locations: list[str], max_ratio_pct:
         # 3. Our own model answers the same question; the outcome must match.
         mine = normalize_judgement(
             gl.nondet.exec_prompt(build_prompt(company, f["posting"]), response_format="json"),
-            text, max_ratio_pct)
+            text, f["posting"]["truncated"], max_ratio_pct)
         return mine["outcome"] == leader.get("outcome")
 
     return gl.vm.run_nondet_unsafe(leader_fn, validator_fn)

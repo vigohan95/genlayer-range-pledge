@@ -126,16 +126,43 @@ def test_location_scope(direct_deploy, module):
 def test_model_answer_is_checked_against_the_posting(direct_deploy, module):
     m = _mod(direct_deploy, module)
     text = _posting(m, *REDDIT)["text"]
-    ok = m.normalize_judgement({"disclosed": True, "quote": REDDIT_QUOTE}, text, 150)
+    ok = m.normalize_judgement({"disclosed": True, "quote": REDDIT_QUOTE}, text, False, 150)
     assert ok["outcome"] == "DISCLOSED" and ok["low"] == 24864300 and ok["high"] == 32200000
-    assert m.normalize_judgement({"disclosed": True, "quote": REDDIT_QUOTE}, text, 120)["outcome"] == "TOO_WIDE"
-    invented = m.normalize_judgement({"disclosed": True, "quote": "Base pay is $200,000 - $210,000"}, text, 150)
+    assert m.normalize_judgement({"disclosed": True, "quote": REDDIT_QUOTE}, text, False, 120)["outcome"] == "TOO_WIDE"
+    invented = m.normalize_judgement({"disclosed": True, "quote": "Base pay is $200,000 - $210,000"}, text, False, 150)
     assert invented["outcome"] == "UNVERIFIED"
-    no_numbers = m.normalize_judgement({"disclosed": True, "quote": "we share base pay ranges"}, text, 150)
+    no_numbers = m.normalize_judgement({"disclosed": True, "quote": "we share base pay ranges"}, text, False, 150)
     assert no_numbers["outcome"] == "UNVERIFIED"
-    assert m.normalize_judgement({"disclosed": False}, text, 150)["outcome"] == "MISSING"
-    assert m.normalize_judgement("not json", text, 150)["outcome"] == "MISSING"
-    assert m.normalize_judgement({"disclosed": "yes", "quote": REDDIT_QUOTE}, text, 150)["outcome"] == "MISSING"
+    assert m.normalize_judgement({"disclosed": False, "quote": ""}, text, False, 150)["outcome"] == "MISSING"
+
+
+def test_only_a_clean_no_counts_as_missing(direct_deploy, module):
+    # Codex review: malformed output used to fall through to MISSING, which pays the finder.
+    m = _mod(direct_deploy, module)
+    text = _posting(m, *STRIPE)["text"]
+
+    def outcome(raw, truncated=False, body=text):
+        return m.normalize_judgement(raw, body, truncated, 150)["outcome"]
+
+    assert outcome({"disclosed": False, "quote": "", "rationale": "no pay figure"}) == "MISSING"
+    assert outcome("not json") == "UNCLEAR"
+    assert outcome(None) == "UNCLEAR"
+    assert outcome([False]) == "UNCLEAR"
+    assert outcome({}) == "UNCLEAR"                                  # no "disclosed" key
+    assert outcome({"disclosed": "no"}) == "UNCLEAR"
+    assert outcome({"disclosed": 0}) == "UNCLEAR"
+    assert outcome({"disclosed": False, "quote": None}) == "UNCLEAR"
+    assert outcome({"disclosed": False, "quote": "Account Executive"}) == "UNCLEAR"   # says no, quotes something
+    assert outcome({"disclosed": False}, truncated=True) == "UNCLEAR"  # only saw part of the posting
+    assert outcome({"disclosed": False}, body="Apply now.") == "UNCLEAR"
+
+
+def test_truncation_is_flagged_and_digested(direct_deploy, module):
+    m = _mod(direct_deploy, module)
+    raw = json.loads(fixture_body(*STRIPE))
+    raw["content"] = raw["content"] + ("&lt;p&gt;" + "x" * 50 + "&lt;/p&gt;") * 700
+    p = m.canonical_posting(raw)
+    assert p["truncated"] is True and len(p["text"]) == m.MAX_TEXT_CHARS
 
 
 def test_prompt_marks_posting_as_data(direct_deploy, module):

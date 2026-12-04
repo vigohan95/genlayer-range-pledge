@@ -259,3 +259,33 @@ def test_board_lookup(direct_vm, direct_deploy, direct_alice):
     pid = pledge(c, direct_vm, direct_alice, "stripe")
     assert c.pledge_for_board("stripe") == pid
     assert c.get_counts() == {"pledges": 1, "notices": 0}
+
+
+def test_malformed_model_output_cannot_open_a_notice(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid = pledge(c, direct_vm, direct_alice, "stripe")
+    mock_posting(direct_vm, *STRIPE)
+    direct_vm.mock_llm(r"pay-transparency pledge", "I think the pay is not listed")
+    with direct_vm.expect_revert("NOT_A_VIOLATION UNCLEAR"):
+        notice(c, direct_vm, direct_bob, pid, STRIPE[1])
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE)
+    direct_vm.mock_llm(r"pay-transparency pledge", json.dumps({"quote": ""}))
+    with direct_vm.expect_revert("NOT_A_VIOLATION UNCLEAR"):
+        notice(c, direct_vm, direct_bob, pid, STRIPE[1])
+    assert c.get_pledge(pid)["reserved"] == 0 and c.get_counts()["notices"] == 0
+
+
+def test_cut_off_or_empty_posting_cannot_open_a_notice(direct_vm, direct_deploy, direct_alice, direct_bob):
+    c = deploy(direct_deploy)
+    pid = pledge(c, direct_vm, direct_alice, "stripe")
+    raw = json.loads(fixture_body(*STRIPE))
+    raw["content"] = raw["content"] + ("&lt;p&gt;" + "x" * 50 + "&lt;/p&gt;") * 700
+    mock_posting(direct_vm, *STRIPE, body=json.dumps(raw))
+    mock_model(direct_vm, False)
+    with direct_vm.expect_revert("NOT_A_VIOLATION UNCLEAR"):
+        notice(c, direct_vm, direct_bob, pid, STRIPE[1])
+    direct_vm.clear_mocks()
+    mock_posting(direct_vm, *STRIPE, body=edited_posting(*STRIPE, content=""))
+    with direct_vm.expect_revert("NOT_A_VIOLATION UNCLEAR"):
+        notice(c, direct_vm, direct_bob, pid, STRIPE[1])
