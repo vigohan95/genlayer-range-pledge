@@ -22,7 +22,7 @@ everyone ─ withdraw_credits()  (pull payments)
 
 ## Why
 
-Colorado, New York City, California, Washington and others ask job postings to carry a good-faith pay range. Enforcement is slow and mostly by lawsuit, and postings still go up without one. Washington's 2025 amendment added a notice-and-cure step: tell the employer, give them a few days to fix it. RangePledge is that loop as a voluntary public promise with money on it. It is not legal advice and says nothing about whether any posting breaks any law.
+Colorado, New York City, California, Washington and others ask job postings to carry a good-faith pay range. Enforcement is slow and mostly by lawsuit, and postings still go up without one. Washington's 2025 amendment (SSB 5408, in force since July 27, 2025) added a notice-and-cure step: anyone can send written notice, and an employer that corrects the posting within five business days owes no penalty for it. RangePledge is that loop as a voluntary public promise with money on it. It is not legal advice and says nothing about whether any posting breaks any law.
 
 What makes this a GenLayer job: "does this text state the pay for this role" is a reading question. Postings bury ranges in the last paragraph, quote a weekly stipend, list compute budgets in dollars, or say "competitive". Code can't settle that; one oracle shouldn't.
 

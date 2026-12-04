@@ -8,7 +8,7 @@ and mostly by lawsuit. RangePledge is the voluntary, cheap version: an
 employer (or anyone sponsoring them) bonds one public Greenhouse job board and
 names the locations it covers. Anyone who finds a covered posting without a
 range files a notice. The employer then has a cure window, the same idea as
-Washington's 2025 notice-and-cure rule. Fixed in time, the finder gets a small
+Washington's 2025 notice-and-cure rule (SSB 5408: five business days). Fixed in time, the finder gets a small
 cure fee. Still missing after the window, the finder is paid from the bond.
 
 Code decides what code can decide: the board and job id, the posting digest,
