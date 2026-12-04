@@ -1,0 +1,30 @@
+[
+  {
+    "board": "airbnb",
+    "job_id": 8385577,
+    "file": "gh_airbnb_8385577.json",
+    "url": "https://boards-api.greenhouse.io/v1/boards/airbnb/jobs/8385577?pay_transparency=true",
+    "why": "structured pay range in the API (pay_input_ranges)"
+  },
+  {
+    "board": "reddit",
+    "job_id": 8433854,
+    "file": "gh_reddit_8433854.json",
+    "url": "https://boards-api.greenhouse.io/v1/boards/reddit/jobs/8433854?pay_transparency=true",
+    "why": "range only in the posting text"
+  },
+  {
+    "board": "stripe",
+    "job_id": 8138044,
+    "file": "gh_stripe_8138044.json",
+    "url": "https://boards-api.greenhouse.io/v1/boards/stripe/jobs/8138044?pay_transparency=true",
+    "why": "US posting whose API copy carries no pay figure"
+  },
+  {
+    "board": "anthropic",
+    "job_id": 5183044008,
+    "file": "gh_anthropic_5183044008.json",
+    "url": "https://boards-api.greenhouse.io/v1/boards/anthropic/jobs/5183044008?pay_transparency=true",
+    "why": "fixed weekly stipend, not a range"
+  }
+]

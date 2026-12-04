@@ -1,0 +1,12 @@
+[project]
+name = "genlayer-range-pledge"
+version = "0.1.0"
+description = "RangePledge: a GenLayer Intelligent Contract where employers bond their pay-transparency promise"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests/direct"]
+markers = [
+    "live: hits the real Greenhouse API (opt in with RANGE_PLEDGE_LIVE=1)",
+]
