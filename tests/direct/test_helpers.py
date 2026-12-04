@@ -22,14 +22,69 @@ def test_posting_text_unescapes_greenhouse_html(direct_deploy, module):
     assert "<" not in p["text"] and "&nbsp;" not in p["text"]
 
 
-def test_money_amounts(direct_deploy, module):
+def _pay(m, q):
+    r = m.parse_pay(q)
+    return r["kind"], r["items"], r["period"]
+
+
+def test_parse_pay_closed_ranges(direct_deploy, module):
     m = _mod(direct_deploy, module)
-    assert m.money_amounts(REDDIT_QUOTE) == [24864300, 32200000]
-    assert m.money_amounts("Pay Range $111,000 — $130,000 USD") == [11100000, 13000000]
-    assert m.money_amounts("between $90k and $120K a year") == [9000000, 12000000]
-    assert m.money_amounts("$28.50 - $34.00 per hour") == [2850, 3400]
-    assert m.money_amounts(ANTHROPIC_QUOTE) == [461500]   # only the USD figure
-    assert m.money_amounts("competitive salary and equity") == []
+    assert _pay(m, REDDIT_QUOTE) == ("OK", [[24864300, 32200000]], "")
+    assert _pay(m, "Pay Range $111,000 — $130,000 USD")[1] == [[11100000, 13000000]]
+    assert _pay(m, "between $90k and $120K a year") == ("OK", [[9000000, 12000000]], "YEAR")
+    assert _pay(m, "$28.50 - $34.00 per hour") == ("OK", [[2850, 3400]], "HOUR")
+
+
+def test_parse_pay_ranges_with_one_marked_end(direct_deploy, module):
+    # Codex review: these used to read as a single fixed figure.
+    m = _mod(direct_deploy, module)
+    assert _pay(m, "$90k–120k")[1] == [[9000000, 12000000]]
+    assert _pay(m, "$90–120k base")[1] == [[9000000, 12000000]]
+    assert _pay(m, "$28.50–34.00/hour") == ("OK", [[2850, 3400]], "HOUR")
+    assert _pay(m, "90,000–120,000 USD")[1] == [[9000000, 12000000]]
+    assert _pay(m, "USD 90,000 to 120,000 per year")[1] == [[9000000, 12000000]]
+    assert _pay(m, "$150,000 - 190,000 usd")[1] == [[15000000, 19000000]]
+
+
+def test_parse_pay_one_sided_figures_are_bounds(direct_deploy, module):
+    m = _mod(direct_deploy, module)
+    for q in ("up to $150,000", "Salary starting at $120,000", "from $95k", "$120k+ DOE",
+              "at least $40/hour", "$150,000 or more"):
+        assert m.parse_pay(q)["kind"] == "BOUND", q
+    assert m.pay_outcome(m.parse_pay("up to $150,000"), 400)["outcome"] == "TOO_WIDE"
+    # "from X to Y" is a range, not a bound
+    assert _pay(m, "from $95,000 to $115,000")[:2] == ("OK", [[9500000, 11500000]])
+
+
+def test_parse_pay_currency(direct_deploy, module):
+    m = _mod(direct_deploy, module)
+    assert m.parse_pay("CA$90,000 - CA$120,000")["kind"] == "FOREIGN"
+    assert m.parse_pay("A$150k - A$170k")["kind"] == "FOREIGN"
+    assert m.parse_pay("£60,000 - 70,000 GBP")["kind"] == "FOREIGN"
+    assert _pay(m, "US$90,000 - US$100,000")[1] == [[9000000, 10000000]]
+    assert _pay(m, ANTHROPIC_QUOTE) == ("OK", [[461500, 461500]], "WEEK")   # only the USD figure
+    assert m.pay_outcome(m.parse_pay("CA$90,000 - CA$120,000"), 150)["outcome"] == "UNCLEAR"
+    assert m.parse_pay("competitive salary and equity")["kind"] == "NONE"
+    assert m.parse_pay("401(k) match and 20 days off")["kind"] == "NONE"
+
+
+def test_parse_pay_keeps_periods_apart(direct_deploy, module):
+    m = _mod(direct_deploy, module)
+    q = "$40 - $45 per hour, or $95,000 - $105,000 per year for salaried staff"
+    assert m.parse_pay(q)["kind"] == "MIXED"
+    assert m.pay_outcome(m.parse_pay(q), 400)["outcome"] == "UNCLEAR"
+    # two ranges, same period: each is tested on its own, not folded into one min/max
+    two = "New York: $150,000 - $180,000; elsewhere in the US: $120,000 - $150,000"
+    assert _pay(m, two)[1] == [[15000000, 18000000], [12000000, 15000000]]
+    assert m.pay_outcome(m.parse_pay(two), 130)["outcome"] == "DISCLOSED"   # 1.20x and 1.25x
+    assert m.pay_outcome(m.parse_pay(two), 120)["outcome"] == "TOO_WIDE"
+    assert m.within(12000000, 18000000, 130) is False                     # the old min/max reading
+
+
+def test_parse_pay_integer_cents(direct_deploy, module):
+    m = _mod(direct_deploy, module)
+    assert _pay(m, "$0.10 - $0.15")[1] == [[10, 15]]
+    assert _pay(m, "$1,234,567.89")[1] == [[123456789, 123456789]]
 
 
 def test_width_rule(direct_deploy, module):

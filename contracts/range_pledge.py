@@ -54,13 +54,32 @@ DISCLOSED = "DISCLOSED"      # a range (or fixed pay) within the pledged width
 TOO_WIDE = "TOO_WIDE"        # a range, but wider than the pledge allows
 MISSING = "MISSING"          # no pay for this role in the posting
 UNVERIFIED = "UNVERIFIED"    # the model said "disclosed" but its quote or numbers don't check out
+UNCLEAR = "UNCLEAR"          # can't be settled from this evidence (foreign currency, mixed periods)
 GONE = "GONE"                # Greenhouse has no such posting on this board
 OUT_OF_SCOPE = "OUT_OF_SCOPE"  # the posting's locations match none of the pledged ones
 VIOLATIONS = (MISSING, TOO_WIDE)
 
 BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_MONEY_PREFIX = re.compile(r"(?:\$|USD\s?)\s?(\d[\d,]*(?:\.\d+)?)\s?([kK])?(?![\w])")
-_MONEY_SUFFIX = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s?([kK])?\s?USD\b")
+# One money token: optional prefix ("$", "US$", "CA$", "USD "), the number, an optional
+# "k", an optional ISO suffix. A "$" with letters in front (CA$, A$, HK$) is not USD.
+_ISO = "USD|CAD|GBP|EUR|AUD|NZD|SGD|HKD|INR|JPY|CHF|MXN|BRL|SEK|NOK|DKK|PLN|ILS|CNY|ZAR"
+_AMOUNT = re.compile(
+    r"(?<![\w$.,])(?P<pre>[a-z]{0,3}\$|usd\s?)?"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?P<k>\s?k\b)?(?P<suf>\s?(?:" + _ISO + r")\b)?",
+    re.IGNORECASE)
+_RANGE_SEP = re.compile(r"^\s*(?:-|\u2010|\u2011|\u2012|\u2013|\u2014|to|and|through)\s*$", re.IGNORECASE)
+_BOUND_BEFORE = re.compile(
+    r"(?:up to|as much as|max(?:imum)?(?: of)?|starting (?:at|from)|starts at|from|at least|"
+    r"min(?:imum)?(?: of)?|no less than|over|above|exceeding|upwards of)\s*:?\s*$", re.IGNORECASE)
+_BOUND_AFTER = re.compile(r"^\s*(?:\+|or more|or higher|or above|and up|and above)", re.IGNORECASE)
+_PERIODS = (
+    ("HOUR", re.compile(r"(?:\bper\s|\ban?\s|/\s?)(?:hour|hr)s?\b|\bhourly\b", re.IGNORECASE)),
+    ("WEEK", re.compile(r"(?:\bper\s|\ba\s|/\s?)(?:week|wk)s?\b|\bweekly\b", re.IGNORECASE)),
+    ("MONTH", re.compile(r"(?:\bper\s|\ba\s|/\s?)(?:month|mo)s?\b|\bmonthly\b", re.IGNORECASE)),
+    ("YEAR", re.compile(r"(?:\bper\s|\ban?\s|/\s?)(?:year|yr|annum)s?\b|\bannual(?:ly)?\b|\byearly\b",
+                        re.IGNORECASE)),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -154,23 +173,104 @@ def assess_structured(structured: list[dict], max_ratio_pct: int) -> str:
     return TOO_WIDE
 
 
-def money_amounts(quote: str) -> list[int]:
-    """Dollar amounts in a quote, in cents. '$248,643.00 - $322,000.00 USD' -> two amounts."""
-    found = _MONEY_PREFIX.findall(quote)
-    if len(found) == 0:
-        found = _MONEY_SUFFIX.findall(quote)
+def _cents(num: str, k: bool) -> int:
+    """'248,643.00' -> 24864300. Integer arithmetic only."""
+    whole, _, frac = num.replace(",", "").partition(".")
+    cents = int(whole) * 100 + int((frac + "00")[:2])
+    return cents * 1000 if k else cents
+
+
+def _currency(pre: str, suf: str) -> str:
+    pre = pre.strip().upper()
+    suf = suf.strip().upper()
+    if pre not in ("", "$", "US$", "USD") or suf not in ("", "USD"):
+        return "OTHER"
+    return "USD" if (pre or suf) else ""
+
+
+def money_tokens(quote: str) -> list[dict]:
     out = []
-    for num, k in found:
-        try:
-            v = float(num.replace(",", ""))
-        except ValueError:
-            continue
-        if k:
-            v *= 1000
-        cents = int(round(v * 100))
-        if cents > 0:
-            out.append(cents)
+    for m in _AMOUNT.finditer(quote):
+        out.append({
+            "cents": _cents(m.group("num"), m.group("k") is not None),
+            "k": m.group("k") is not None,
+            "cur": _currency(m.group("pre") or "", m.group("suf") or ""),
+            "start": m.start(),
+            "end": m.end(),
+        })
     return out
+
+
+def parse_pay(quote: str) -> dict:
+    """Read the pay a quote states, in USD cents.
+
+    kind: OK (every USD figure is a closed range or a fixed amount), BOUND (some USD
+    figure is one-sided: 'up to $150,000', '$120k+'), FOREIGN (figures, none in USD),
+    MIXED (more than one pay period named), NONE (no figures at all).
+    items: [low, high] per range or fixed amount, in the order they appear."""
+    toks = money_tokens(quote)
+    items = []
+    bound = False
+    foreign = False
+    i = 0
+    while i < len(toks):
+        a = toks[i]
+        b = toks[i + 1] if i + 1 < len(toks) else None
+        if b is not None and _RANGE_SEP.match(quote[a["end"]:b["start"]]) is not None:
+            lo, hi = a["cents"], b["cents"]
+            # "$90-120k": the k on one end applies to a short bare number on the other.
+            if b["k"] and not a["k"] and lo < 100000:
+                lo *= 1000
+            if a["k"] and not b["k"] and hi < 100000:
+                hi *= 1000
+            curs = {a["cur"], b["cur"]} - {""}
+            if lo > 0 and hi >= lo and len(curs) > 0:
+                if curs == {"USD"}:
+                    items.append([lo, hi])
+                else:
+                    foreign = True
+                i += 2
+                continue
+        if a["cur"] == "USD":
+            before = quote[max(0, a["start"] - 30):a["start"]]
+            after = quote[a["end"]:a["end"] + 12]
+            if _BOUND_BEFORE.search(before) is not None or _BOUND_AFTER.match(after) is not None:
+                bound = True
+            elif a["cents"] > 0:
+                items.append([a["cents"], a["cents"]])
+        elif a["cur"] == "OTHER":
+            foreign = True
+        i += 1
+    periods = [name for name, rx in _PERIODS if rx.search(quote) is not None]
+    period = periods[0] if len(periods) == 1 else ""
+    if len(periods) > 1:
+        kind = "MIXED"
+    elif bound:
+        kind = "BOUND"
+    elif len(items) > 0:
+        kind = "OK"
+    elif foreign:
+        kind = "FOREIGN"
+    else:
+        kind = "NONE"
+    return {"kind": kind, "items": items, "period": period}
+
+
+def pay_outcome(pay: dict, max_ratio_pct: int) -> dict:
+    """What the parsed pay means for the pledge. Each range is tested on its own:
+    an hourly and a yearly figure are never folded into one min/max."""
+    if pay["kind"] == "NONE":
+        return {"outcome": UNVERIFIED, "low": 0, "high": 0}
+    if pay["kind"] in ("FOREIGN", "MIXED"):
+        return {"outcome": UNCLEAR, "low": 0, "high": 0}
+    if pay["kind"] == "BOUND":
+        # A one-sided figure is not a range: as wide as it gets.
+        return {"outcome": TOO_WIDE, "low": 0, "high": 0}
+    for lo, hi in pay["items"]:
+        if not within(lo, hi, max_ratio_pct):
+            return {"outcome": TOO_WIDE, "low": lo, "high": hi}
+    lo, hi = pay["items"][0]
+    return {"outcome": DISCLOSED, "low": lo, "high": hi}
 
 
 def _squash(s: str) -> str:
@@ -192,12 +292,10 @@ def normalize_judgement(raw: typing.Any, text: str, max_ratio_pct: int) -> dict:
         return {"outcome": MISSING, "quote": "", "low": 0, "high": 0, "rationale": rationale}
     if len(quote) < MIN_QUOTE_CHARS or quote not in text:
         return {"outcome": UNVERIFIED, "quote": "", "low": 0, "high": 0, "rationale": rationale}
-    amounts = money_amounts(quote)
-    if len(amounts) == 0:
-        return {"outcome": UNVERIFIED, "quote": quote, "low": 0, "high": 0, "rationale": rationale}
-    lo, hi = min(amounts), max(amounts)
-    outcome = DISCLOSED if within(lo, hi, max_ratio_pct) else TOO_WIDE
-    return {"outcome": outcome, "quote": quote, "low": lo, "high": hi, "rationale": rationale}
+    r = pay_outcome(parse_pay(quote), max_ratio_pct)
+    if r["outcome"] in (UNVERIFIED, UNCLEAR):
+        return {"outcome": r["outcome"], "quote": "", "low": 0, "high": 0, "rationale": rationale}
+    return {"outcome": r["outcome"], "quote": quote, "low": r["low"], "high": r["high"], "rationale": rationale}
 
 
 def build_prompt(company: str, posting: dict) -> str:
@@ -348,10 +446,8 @@ def _check_posting(board: str, job_id: int, locations: list[str], max_ratio_pct:
             q = leader.get("quote")
             if not isinstance(q, str) or len(q) < MIN_QUOTE_CHARS or q not in text:
                 return False
-            amounts = money_amounts(q)
-            if len(amounts) == 0 or min(amounts) != leader.get("low") or max(amounts) != leader.get("high"):
-                return False
-            if (leader.get("outcome") == DISCLOSED) != within(min(amounts), max(amounts), max_ratio_pct):
+            r = pay_outcome(parse_pay(q), max_ratio_pct)
+            if r["outcome"] != leader.get("outcome") or r["low"] != leader.get("low") or r["high"] != leader.get("high"):
                 return False
         # 3. Our own model answers the same question; the outcome must match.
         mine = normalize_judgement(
@@ -586,6 +682,8 @@ class RangePledge(gl.Contract):
         res = _check_posting(p.board, int(n.job_id), split_locations(p.locations),
                              int(p.max_ratio_pct), p.company)
         outcome = res["outcome"]
+        if outcome == UNCLEAR:
+            raise gl.vm.UserError("UNDETERMINED")
         n.final_outcome = outcome
         n.final_digest = res["digest"]
         if len(res["quote"]) > 0:
