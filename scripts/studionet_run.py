@@ -27,7 +27,9 @@ CURE, GRACE, EXIT = 300, 0, 300
 
 
 def load(path):
-    p = Path(path)
+    p = Path(path).resolve()
+    if ROOT in p.parents:
+        sys.exit("keep STATE.json outside the repo, it holds private keys")
     if p.exists():
         return json.loads(p.read_text())
     st = {"keys": {n: Account.create().key.hex() for n in ("sponsor", "finder", "range_sponsor")}, "tx": {}}

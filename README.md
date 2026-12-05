@@ -72,11 +72,11 @@ pytest                                                   # 73 direct-mode tests
 RANGE_PLEDGE_LIVE=1 pytest tests/direct/test_live_greenhouse.py -s   # opt-in: real Greenhouse, model mocked
 ```
 
-`test_demo_run_upheld_cured_and_payouts_add_up` is the Studio run done locally: 10-minute cure window, one posting left as is (UPHELD), one fixed inside the window (CURED), exit, then every party withdraws and the transfers add up to the bond.
+`test_demo_run_upheld_cured_and_payouts_add_up` is a direct-mode rehearsal of the Studionet run, with web and model responses mocked: 10-minute cure window, one posting left as is (UPHELD), one fixed inside the window (CURED), exit, then every party withdraws and the transfers add up to the bond.
 
 ## Live on Studionet
 
-Contract [`0x54623307e74d1E16776a1dF33bABD5A68b57e285`](https://explorer-studio.genlayer.com/address/0x54623307e74d1E16776a1dF33bABD5A68b57e285), code at c38e72f, deployed 2026-12-05 with demo timings `300, 0, 300` (5-minute cure window, no grace period, 5-minute exit notice). Real Greenhouse postings, Studio's own validators and models, nothing mocked. Sponsor `0x9FEf…802a`, finder `0xe721…e526`. `scripts/studionet_run.py` replays it step by step.
+Contract [`0x54623307e74d1E16776a1dF33bABD5A68b57e285`](https://explorer-studio.genlayer.com/address/0x54623307e74d1E16776a1dF33bABD5A68b57e285), code at c38e72f, deployed 2026-12-05 with demo timings `300, 0, 300` (5-minute cure window, no grace period, 5-minute exit notice). Real Greenhouse postings, Studio's own validators and models, nothing mocked. Sponsor `0x9FEf…802a`, finder `0xe721…e526`. `scripts/studionet_run.py` is the manual script I used, one step per call; it keeps throwaway keys in a state file you point it at, outside the repo.
 
 | step | tx | result |
 |---|---|---|
@@ -88,13 +88,13 @@ Contract [`0x54623307e74d1E16776a1dF33bABD5A68b57e285`](https://explorer-studio.
 | `file_notice(1, 8433854)`, Reddit posting with "$248,643.00 - $322,000.00 USD" in the text | [`0xa457cfb1…`](https://explorer-studio.genlayer.com/tx/0xa457cfb1b1c8c843c32968e7aaa6303fdd17d02256788d9e21d834bd846dcbdf) | reverts `NOT_A_VIOLATION DISCLOSED` |
 | `resolve_notice(0)` after the window | [`0x834707b0…`](https://explorer-studio.genlayer.com/tx/0x834707b0f76e875c69b9e07561a3ac811ed300b56cb79c634f1ae075cb5ee276) | UPHELD, 2 GEN to the finder, 0.5 GEN back to the pledge |
 | `request_withdrawal(0)` | [`0x19a27abe…`](https://explorer-studio.genlayer.com/tx/0x19a27abeec1d47ace940d4b91cc89846e5cbebd751c90c1c260725270dd90beb) | WITHDRAWING |
-| `withdraw_pledge(0)` after the notice | [`0x71b8e6ef…`](https://explorer-studio.genlayer.com/tx/0x71b8e6efc6cdac055e06fd61762b2c0990eadc26edcf58fe8bd7e68cf41c9aa7) | CLOSED, 8 GEN credited to the sponsor |
+| `withdraw_pledge(0)` after the 5-minute exit period, no open notices | [`0x71b8e6ef…`](https://explorer-studio.genlayer.com/tx/0x71b8e6efc6cdac055e06fd61762b2c0990eadc26edcf58fe8bd7e68cf41c9aa7) | CLOSED, 8 GEN credited to the sponsor |
 | sponsor `withdraw_credits()` | [`0x36331f22…`](https://explorer-studio.genlayer.com/tx/0x36331f22e81b83b16ebf6f1e770ceaab102df895c0598a1d5f92860e530e2772) | 8 GEN |
 | finder `withdraw_credits()` | [`0xa4049a0e…`](https://explorer-studio.genlayer.com/tx/0xa4049a0e510e169baf30c40de87a1dc99b2f6d6657487d47584df1e3f55231b6) | 2 GEN |
 
-8 + 2 = the 10 GEN bond. Pledge 1 is left open.
+8 + 2 = pledge 0's 10 GEN bond. Pledge 1 (5 GEN) is left open.
 
-What this run doesn't show: a CURED notice. That needs a posting that gets a range added inside the window, and I don't run a Greenhouse board. The cure path is covered by the direct tests with an edited copy of the same Stripe posting.
+What this run doesn't show: a CURED notice. That needs a posting that gets a range added inside the window, and I don't run a Greenhouse board. Cures (DISCLOSED, GONE, OUT_OF_SCOPE) are covered by the direct tests with edited copies of the same Stripe posting.
 
 Studio fees: genlayer-py 0.18's default fee estimate came back `InsufficientFees` for the deploy, so the script pays a fixed 0.1 test GEN fee value per transaction.
 
