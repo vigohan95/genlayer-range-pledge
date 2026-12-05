@@ -74,6 +74,30 @@ RANGE_PLEDGE_LIVE=1 pytest tests/direct/test_live_greenhouse.py -s   # opt-in: r
 
 `test_demo_run_upheld_cured_and_payouts_add_up` is the Studio run done locally: 10-minute cure window, one posting left as is (UPHELD), one fixed inside the window (CURED), exit, then every party withdraws and the transfers add up to the bond.
 
+## Live on Studionet
+
+Contract [`0x54623307e74d1E16776a1dF33bABD5A68b57e285`](https://explorer-studio.genlayer.com/address/0x54623307e74d1E16776a1dF33bABD5A68b57e285), code at c38e72f, deployed 2026-12-05 with demo timings `300, 0, 300` (5-minute cure window, no grace period, 5-minute exit notice). Real Greenhouse postings, Studio's own validators and models, nothing mocked. Sponsor `0x9FEf…802a`, finder `0xe721…e526`. `scripts/studionet_run.py` replays it step by step.
+
+| step | tx | result |
+|---|---|---|
+| deploy | [`0x04b160b8…`](https://explorer-studio.genlayer.com/tx/0x04b160b85aa3a468e06ffb7807d9cf6a32f60ac9124180db5ca119e032080e3a) | |
+| pledge 0 on `stripe`, US places, 1.5x, 2 GEN payout, 0.5 GEN cure fee, 10 GEN bond | [`0x36315c46…`](https://explorer-studio.genlayer.com/tx/0x36315c46e6932012a31bad1782417ee819a8ee98b6bd46c2726adb3973fe12f3) | ACTIVE |
+| pledge 1 on `reddit`, same terms, 5 GEN | [`0x223bd7b3…`](https://explorer-studio.genlayer.com/tx/0x223bd7b3c7b813126d9bcb81ce67e12c6b08363e7b4253404efbb1167b2eab64) | ACTIVE |
+| `file_notice(0, 8138044)`, Stripe's AI Sales AE posting, no pay in the API copy | [`0x093b8518…`](https://explorer-studio.genlayer.com/tx/0x093b851887a6f59fe4112128201c2cfc3c312e0e0db49fbd5ae76c377835a037) | notice 0 OPEN, `MISSING`, 2.5 GEN reserved |
+| `confirm_cure(0)` inside the window, posting unchanged | [`0x5c56233e…`](https://explorer-studio.genlayer.com/tx/0x5c56233e732f9f0a17b7e26c4fb6dd46fffa4c15f8704f3a24cad57cf2430f6c) | reverts `NOT_CURED MISSING` |
+| `file_notice(1, 8433854)`, Reddit posting with "$248,643.00 - $322,000.00 USD" in the text | [`0xa457cfb1…`](https://explorer-studio.genlayer.com/tx/0xa457cfb1b1c8c843c32968e7aaa6303fdd17d02256788d9e21d834bd846dcbdf) | reverts `NOT_A_VIOLATION DISCLOSED` |
+| `resolve_notice(0)` after the window | [`0x834707b0…`](https://explorer-studio.genlayer.com/tx/0x834707b0f76e875c69b9e07561a3ac811ed300b56cb79c634f1ae075cb5ee276) | UPHELD, 2 GEN to the finder, 0.5 GEN back to the pledge |
+| `request_withdrawal(0)` | [`0x19a27abe…`](https://explorer-studio.genlayer.com/tx/0x19a27abeec1d47ace940d4b91cc89846e5cbebd751c90c1c260725270dd90beb) | WITHDRAWING |
+| `withdraw_pledge(0)` after the notice | [`0x71b8e6ef…`](https://explorer-studio.genlayer.com/tx/0x71b8e6efc6cdac055e06fd61762b2c0990eadc26edcf58fe8bd7e68cf41c9aa7) | CLOSED, 8 GEN credited to the sponsor |
+| sponsor `withdraw_credits()` | [`0x36331f22…`](https://explorer-studio.genlayer.com/tx/0x36331f22e81b83b16ebf6f1e770ceaab102df895c0598a1d5f92860e530e2772) | 8 GEN |
+| finder `withdraw_credits()` | [`0xa4049a0e…`](https://explorer-studio.genlayer.com/tx/0xa4049a0e510e169baf30c40de87a1dc99b2f6d6657487d47584df1e3f55231b6) | 2 GEN |
+
+8 + 2 = the 10 GEN bond. Pledge 1 is left open.
+
+What this run doesn't show: a CURED notice. That needs a posting that gets a range added inside the window, and I don't run a Greenhouse board. The cure path is covered by the direct tests with an edited copy of the same Stripe posting.
+
+Studio fees: genlayer-py 0.18's default fee estimate came back `InsufficientFees` for the deploy, so the script pays a fixed 0.1 test GEN fee value per transaction.
+
 ## Limits
 
 - Greenhouse only. Lever and Ashby have similar public APIs; adding one means another fetch-and-normalise function.
